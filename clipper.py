@@ -150,6 +150,24 @@ def transcribe(path, srt, device='cpu', model='small'):
             if text: blocks.append(f'{len(blocks)+1}\n{srt_time(chunk[0].start)} --> {srt_time(chunk[-1].end)}\n{text}\n')
     srt.write_text('\n'.join(blocks),encoding='utf-8')
 
+def overlay_font():
+    """Select a real font file instead of relying on FFmpeg's font discovery."""
+    override = os.environ.get('SUPREMECLIPPERS_FONT')
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_file():
+            raise ValueError('SUPREMECLIPPERS_FONT must point to an existing font file.')
+        return path
+    windows_fonts = Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Fonts'
+    candidates = [windows_fonts / 'arial.ttf', windows_fonts / 'segoeui.ttf',
+                  Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'),
+                  Path('/usr/share/fonts/truetype/croscore/Arimo-Regular.ttf'),
+                  Path('/System/Library/Fonts/Supplemental/Arial.ttf')]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise ValueError('No overlay font found. Set SUPREMECLIPPERS_FONT to a local TTF file.')
+
 def render(db,cid,work,captions=None,whisper=False,device='cpu',intro=None):
     c=get_clip(db,cid); ensure_unqueued(db,cid)
     if not c['source_file'] or not c['permission'] or not c['editorial']: raise ValueError('Import rights-cleared media first.')
@@ -167,10 +185,12 @@ def render(db,cid,work,captions=None,whisper=False,device='cpu',intro=None):
         if (tmp/'captions.srt').exists() and (tmp/'captions.srt').stat().st_size:
             filters+=",subtitles=captions.srt:force_style='FontName=Arial,FontSize=19,Bold=1,Outline=2,Alignment=2,MarginV=55'"
         # Brand and optional user-written editorial context; reviewed visually before queueing.
+        # Relative font filename avoids Windows drive-letter and filter escaping issues.
+        shutil.copyfile(overlay_font(), tmp/'overlay.ttf')
         (tmp/'brand.txt').write_text('SUPREMECLIPPERS',encoding='utf-8')
-        filters+=",drawtext=textfile=brand.txt:expansion=none:fontcolor=white:fontsize=35:box=1:boxcolor=black@0.65:boxborderw=10:x=(w-tw)/2:y=70"
+        filters+=",drawtext=fontfile=overlay.ttf:textfile=brand.txt:expansion=none:fontcolor=white:fontsize=35:box=1:boxcolor=black@0.65:boxborderw=10:x=(w-tw)/2:y=70"
         if intro:
-            (tmp/'intro.txt').write_text(intro,encoding='utf-8'); filters+=",drawtext=textfile=intro.txt:expansion=none:fontcolor=white:fontsize=43:box=1:boxcolor=black@0.75:boxborderw=12:x=(w-tw)/2:y=165:enable='lt(t,4)'"
+            (tmp/'intro.txt').write_text(intro,encoding='utf-8'); filters+=",drawtext=fontfile=overlay.ttf:textfile=intro.txt:expansion=none:fontcolor=white:fontsize=43:box=1:boxcolor=black@0.75:boxborderw=12:x=(w-tw)/2:y=165:enable='lt(t,4)'"
         filters+='[out]'
         args=['ffmpeg','-hide_banner','-loglevel','error','-y','-filter_complex_threads','1','-i',str(src),'-filter_complex',filters,'-map','[out]','-map','0:a:0?','-c:v','libx264','-threads','4','-preset','veryfast','-crf','21','-pix_fmt','yuv420p','-c:a','aac','-b:a','160k','-movflags','+faststart',str(tmp/'render.mp4')]
         subprocess.run(args,cwd=tmp,check=True); os.replace(tmp/'render.mp4',dest)
