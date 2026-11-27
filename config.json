@@ -1,0 +1,16 @@
+{
+  "brand": "SupremeClippers",
+  "timezone": "America/New_York",
+  "slots": ["09:00", "12:00", "15:00", "18:00", "21:00"],
+  "lookback_hours": 48,
+  "max_pages_per_streamer": 2,
+  "accounts": {"youtube": "@supremeclipperss", "tiktok_display_name": "SupremeClips"},
+  "streamers": [
+    {"login":"kaicenat","category":"irl"}, {"login":"fanum","category":"irl"},
+    {"login":"dukedennis","category":"irl"}, {"login":"extraemily","category":"irl"},
+    {"login":"agent00","category":"irl"}, {"login":"nmplol","category":"irl"},
+    {"login":"caseoh_","category":"gaming"}, {"login":"jynxzi","category":"gaming"},
+    {"login":"xqc","category":"gaming"}, {"login":"loltyler1","category":"gaming"},
+    {"login":"lirik","category":"gaming"}, {"login":"sodapoppin","category":"gaming"}
+  ]
+}
