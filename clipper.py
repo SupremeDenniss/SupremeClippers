@@ -44,7 +44,11 @@ def db_open(path):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=30); db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys=ON'); db.execute('PRAGMA journal_mode=WAL')
-    db.executescript(SCHEMA); return db
+    db.executescript(SCHEMA)
+    cols={r['name'] for r in db.execute('PRAGMA table_info(queue)')}
+    for field in ('instagram_status','instagram_link'):
+        if field not in cols: db.execute('ALTER TABLE queue ADD COLUMN '+field+' TEXT')
+    db.commit(); return db
 
 def env_load():
     p = ROOT/'.env'
@@ -231,11 +235,11 @@ def render(db,cid,work,captions=None,whisper=False,device='cpu',intro=None):
         tmp=Path(temp); filters='[0:v]split=2[bg][fg];[bg]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=20:2,scale=1080:1920[b];[fg]scale=1080:1920:force_original_aspect_ratio=decrease[f];[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30'
         if captions: shutil.copy2(Path(captions).resolve(strict=True),tmp/'captions.srt')
         elif whisper: transcribe(src,tmp/'captions.srt',device=device)
+        shutil.copyfile(overlay_font(), tmp/'overlay.ttf')
         if (tmp/'captions.srt').exists() and (tmp/'captions.srt').stat().st_size:
-            filters+=",subtitles=captions.srt:force_style='FontName=Arial,FontSize=19,Bold=1,Outline=2,Alignment=2,MarginV=55'"
+            filters+=",subtitles=captions.srt:fontsdir=.:force_style='FontName=Arial,FontSize=19,Bold=1,Outline=2,Alignment=2,MarginV=55'"
         # Brand and optional user-written editorial context; reviewed visually before queueing.
         # Relative font filename avoids Windows drive-letter and filter escaping issues.
-        shutil.copyfile(overlay_font(), tmp/'overlay.ttf')
         (tmp/'brand.txt').write_text('SUPREMECLIPPERS',encoding='utf-8')
         filters+=",drawtext=fontfile=overlay.ttf:textfile=brand.txt:expansion=none:fontcolor=white:fontsize=35:box=1:boxcolor=black@0.65:boxborderw=10:x=(w-tw)/2:y=70"
         if intro:
@@ -290,16 +294,18 @@ def export(db,cfg,dest,day):
         if digest(c['output_file'])!=c['output_sha']: raise ValueError('Queued media checksum changed.')
         media=dest/(hashlib.sha256(c['clip_id'].encode()).hexdigest()[:16]+'.mp4'); shutil.copy2(c['output_file'],media)
         entries.append({'clip_id':c['clip_id'],'media':media.name,'sha256':c['output_sha'],'source':c['source_url'],'streamer':c['streamer'],'rights_reviewed_locally':True,'publish_at':local.isoformat(),'youtube':{'account':cfg['accounts']['youtube'],'title':c['title'],'description':c['description'],'privacy':None},'tiktok':{'account':cfg['accounts']['tiktok_display_name'],'text':c['tiktok_text'],'privacy':None,'allow_comments':None,'music_usage_confirmed':None}})
-    manifest={'version':1,'status':'LOCAL_PLAN_NOT_SCHEDULED','timezone':cfg['timezone'],'entries':entries,'instructions':'Import each video once into vidIQ, create one cross-platform draft, confirm platform settings and exact times, obtain approval before scheduling. Do not submit synthetic demo assets.'}
+    for entry in entries:
+        entry['instagram']={'account':cfg['accounts'].get('instagram','Confirm connected Instagram account'),'text':entry['tiktok']['text']}
+    manifest={'version':2,'status':'LOCAL_PLAN_NOT_SCHEDULED','timezone':cfg['timezone'],'entries':entries,'instructions':'Import each video once into vidIQ, create one cross-platform draft, confirm platform settings and exact times, obtain approval before scheduling. Do not submit synthetic demo assets.'}
     (dest/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False),encoding='utf-8'); return len(entries)
 
-def record(db,cid,post_id,youtube,tiktok,ylink=None,tlink=None):
+def record(db,cid,post_id,youtube,tiktok,ylink=None,tlink=None,instagram=None,ilink=None):
     if not db.execute('SELECT 1 FROM queue WHERE clip_id=?',(cid,)).fetchone(): raise ValueError('No queue entry.')
     current=db.execute('SELECT * FROM queue WHERE clip_id=?',(cid,)).fetchone()
     if current['post_id'] and current['post_id']!=post_id: raise ValueError('Keep the same vidIQ post ID to prevent duplicate posts.')
-    for previous, next_status in [(current['youtube_status'],youtube),(current['tiktok_status'],tiktok)]:
+    for previous, next_status in [(current['youtube_status'],youtube),(current['tiktok_status'],tiktok),(current['instagram_status'],instagram if instagram is not None else current['instagram_status'])]:
         if previous=='completed' and next_status!='completed': raise ValueError('Do not overwrite a successful delivery.')
-    db.execute('UPDATE queue SET post_id=?,youtube_status=?,tiktok_status=?,youtube_link=COALESCE(?,youtube_link),tiktok_link=COALESCE(?,tiktok_link),state=? WHERE clip_id=?',(post_id,youtube,tiktok,ylink,tlink,'recorded',cid))
+    db.execute('UPDATE queue SET post_id=?,youtube_status=?,tiktok_status=?,youtube_link=COALESCE(?,youtube_link),tiktok_link=COALESCE(?,tiktok_link),instagram_status=COALESCE(?,instagram_status),instagram_link=COALESCE(?,instagram_link),state=? WHERE clip_id=?',(post_id,youtube,tiktok,ylink,tlink,instagram,ilink,'recorded',cid))
 
 def demo(db,work):
     cid='demo:synthetic'; upsert(db,dict(id=cid,streamer='synthetic',category='gaming',title='Synthetic test only',source_url='local:synthetic',created_at=stamp(now()),duration=6,views=0)); db.execute('UPDATE clips SET synthetic=1 WHERE id=?',(cid,))
@@ -321,7 +327,7 @@ def main():
         a=sub.add_parser(cmd); a.add_argument('--date',type=date.fromisoformat,required=True)
         if cmd=='export': a.add_argument('--out',type=Path,default=ROOT/'export')
     sub.add_parser('queue'); sub.add_parser('demo')
-    a=sub.add_parser('record'); a.add_argument('id'); a.add_argument('--post-id',required=True); statuses=['draft','scheduled','submitted','inProgress','completed','failed','cancelled','reconciliationRequired','refused']; a.add_argument('--youtube',choices=statuses,required=True); a.add_argument('--tiktok',choices=statuses,required=True); a.add_argument('--youtube-link'); a.add_argument('--tiktok-link')
+    a=sub.add_parser('record'); a.add_argument('id'); a.add_argument('--post-id',required=True); statuses=['draft','scheduled','submitted','inProgress','completed','failed','cancelled','reconciliationRequired','refused']; a.add_argument('--youtube',choices=statuses,required=True); a.add_argument('--tiktok',choices=statuses,required=True); a.add_argument('--youtube-link'); a.add_argument('--tiktok-link'); a.add_argument('--instagram',choices=statuses); a.add_argument('--instagram-link')
     a=p.parse_args(); cfg=config(); db=db_open(a.db)
     try:
         with db:
@@ -356,7 +362,7 @@ def main():
             elif a.cmd=='export': print(f'Exported {export(db,cfg,a.out,a.date)} clips; nothing scheduled.')
             elif a.cmd=='queue':
                 for row in db.execute('SELECT * FROM queue ORDER BY slot'): print(json.dumps(dict(row),ensure_ascii=False))
-            elif a.cmd=='record': record(db,a.id,a.post_id,a.youtube,a.tiktok,a.youtube_link,a.tiktok_link); print('External status recorded; not independently verified.')
+            elif a.cmd=='record': record(db,a.id,a.post_id,a.youtube,a.tiktok,a.youtube_link,a.tiktok_link,a.instagram,a.instagram_link); print('External status recorded; not independently verified.')
             elif a.cmd=='demo': print('Synthetic preview (never publish):',demo(db,a.work))
     finally: db.close()
 
