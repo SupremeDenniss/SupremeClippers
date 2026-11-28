@@ -1,6 +1,10 @@
 .env
 .venv/
+data/
 __pycache__/
 *.pyc
-data/
-export/
+*.backup.py
+*.sqlite
+*.sqlite3
+*.db
+.pytest_cache/

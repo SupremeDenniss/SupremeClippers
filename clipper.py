@@ -96,14 +96,63 @@ def upsert(db, c, at=None):
        ON CONFLICT(id) DO UPDATE SET views=excluded.views, observed_at=excluded.observed_at,velocity=excluded.velocity''',c)
 
 def score(c, at=None):
+    """Bounded metadata score (0–100); not an entertainment or rights judgment."""
     age=max(0,((at or now())-parse(c['created_at'])).total_seconds()/3600)
-    velocity=c['velocity'] if c['velocity'] is not None else c['views']/max(1,age)
-    return round(4*math.log1p(max(0,velocity))+1.2*math.log1p(c['views'])+10*math.exp(-age/24)+(3 if 20<=c['duration']<=90 else 0),2)
+    views=max(0,c['views'])
+    measured=c['velocity'] is not None
+    velocity=max(0,c['velocity'] if measured else views/max(1,age))
+    # Saturating log terms keep very large counts from overwhelming other signals.
+    popularity=45*min(1,math.log1p(views)/math.log1p(20000))
+    growth=35*min(1,math.log1p(velocity)/math.log1p(2000))*(1 if measured else .5)
+    freshness=15*math.exp(-age/24)
+    duration=5 if 20<=c['duration']<=60 else (2 if 10<=c['duration']<=90 else 0)
+    return round(popularity+growth+freshness+duration,2)
 
-def ranked(db, ready=False):
-    sql='SELECT c.* FROM clips c LEFT JOIN queue q ON q.clip_id=c.id WHERE q.clip_id IS NULL'
-    if ready: sql+=' AND c.reviewed_sha IS NOT NULL AND c.synthetic=0'
-    return sorted(db.execute(sql),key=lambda c:(score(c),c['id']),reverse=True)
+# Title-only triage; false positives require human review, not automatic conclusions.
+REVIEW_PATTERNS={
+    'possible reuse objection': r'(?i)\b(?:dislike|hate|against|stop|ban|no)\b.{0,70}\bclip(?:p+ing|s?)\b',
+    'possible sexual/nudity content': r'(?i)\b(?:boobies|boobs|naked|nudity|porn|nsfw|nudes?)\b',
+}
+
+def review_flags(c):
+    return [label for label,pattern in REVIEW_PATTERNS.items() if re.search(pattern,c['title'])]
+
+def candidate_issues(c, at=None, min_views=100, breakout_rate=50, max_age=48, max_stale=3):
+    at=at or now(); age=max(0,(at-parse(c['created_at'])).total_seconds()/3600)
+    stale=max(0,(at-parse(c['observed_at'])).total_seconds()/3600)
+    issues=review_flags(c)
+    if c['synthetic']: issues.append('synthetic')
+    if age>max_age: issues.append('outside discovery window')
+    if stale>max_stale: issues.append('stale observation')
+    # Only measured growth qualifies for a low-view exception.
+    breakout=age<=6 and c['velocity'] is not None and c['velocity']>=breakout_rate
+    if c['views']<min_views and not breakout: issues.append('below view floor')
+    if not 5<=c['duration']<=180: issues.append('duration outside renderer limits')
+    return issues
+
+def ranked(db, ready=False, at=None):
+    at=at or now()
+    sql='SELECT c.* FROM clips c LEFT JOIN queue q ON q.clip_id=c.id WHERE q.clip_id IS NULL AND c.synthetic=0'
+    if ready: sql+=' AND c.reviewed_sha IS NOT NULL'
+    return sorted(db.execute(sql),key=lambda c:(score(c,at),c['id']),reverse=True)
+
+def shortlist(db,limit=10,at=None,min_views=100,breakout_rate=50,max_age=48,max_stale=3):
+    if limit<1 or min_views<0 or breakout_rate<0 or max_age<=0 or max_stale<=0:
+        raise ValueError('Invalid shortlist thresholds.')
+    at=at or now()
+    pool=[c for c in ranked(db,at=at) if not candidate_issues(c,at,min_views,breakout_rate,max_age,max_stale)]
+    selected=[]; used=set(); creators={}; categories={'irl':0,'gaming':0}
+    target={'irl':math.ceil(limit*.6),'gaming':limit-math.ceil(limit*.6)}
+    # Fill category targets first, then use spare slots without violating creator cap.
+    for enforce in (True,False):
+        for c in pool:
+            if len(selected)>=limit: break
+            creator=c['streamer'].casefold(); cat=c['category']
+            if c['id'] in used or creators.get(creator,0)>=2: continue
+            if enforce and categories.get(cat,0)>=target.get(cat,0): continue
+            selected.append(c); used.add(c['id']); creators[creator]=creators.get(creator,0)+1
+            categories[cat]=categories.get(cat,0)+1
+    return sorted(selected,key=lambda c:(score(c,at),c['id']),reverse=True)
 
 def get_clip(db, cid):
     c=db.execute('SELECT * FROM clips WHERE id=?',(cid,)).fetchone()
@@ -262,6 +311,7 @@ def demo(db,work):
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('--db',type=Path,default=ROOT/'data/clips.db'); p.add_argument('--work',type=Path,default=ROOT/'data'); sub=p.add_subparsers(dest='cmd',required=True)
     sub.add_parser('discover'); a=sub.add_parser('rank'); a.add_argument('--limit',type=int,default=30)
+    a=sub.add_parser('shortlist'); a.add_argument('--limit',type=int,default=10); a.add_argument('--min-views',type=int,default=100); a.add_argument('--breakout-rate',type=float,default=50)
     a=sub.add_parser('add'); a.add_argument('id'); a.add_argument('--streamer',required=True); a.add_argument('--category',choices=['irl','gaming'],required=True); a.add_argument('--title',required=True); a.add_argument('--url',required=True); a.add_argument('--duration',type=float,required=True); a.add_argument('--views',type=int,default=0); a.add_argument('--created-at')
     a=sub.add_parser('import'); a.add_argument('id'); a.add_argument('file'); a.add_argument('--permission',required=True); a.add_argument('--editorial',required=True)
     a=sub.add_parser('render'); a.add_argument('id'); a.add_argument('--captions'); a.add_argument('--whisper',action='store_true'); a.add_argument('--device',choices=['cpu','cuda'],default='cpu'); a.add_argument('--intro')
@@ -280,7 +330,18 @@ def main():
                 for c in Twitch().clips(cfg): upsert(db,c); n+=1
                 print(f'Observed {n} Twitch clips (metadata only).')
             elif a.cmd=='rank':
-                for c in ranked(db)[:a.limit]: print(f"{score(c):6.2f} {c['category']:7} {c['streamer']:14} {c['views']:8} views {c['id']} | {c['title']} | {c['source_url']}")
+                at=now()
+                for c in ranked(db,at=at)[:a.limit]:
+                    velocity=f"{c['velocity']:.1f}/h" if c['velocity'] is not None else 'unmeasured'
+                    issues=candidate_issues(c,at,max_age=cfg['lookback_hours'])
+                    flags=' | REVIEW: '+', '.join(issues) if issues else ''
+                    print(f"{score(c,at):6.2f} {c['category']:7} {c['streamer']:14} {c['views']:8} views {velocity:>12} {c['id']} | {c['title']} | {c['source_url']}{flags}")
+            elif a.cmd=='shortlist':
+                at=now(); rows=shortlist(db,a.limit,at,a.min_views,a.breakout_rate,cfg['lookback_hours'])
+                for c in rows:
+                    velocity=f"{c['velocity']:.1f}/h" if c['velocity'] is not None else 'unmeasured'
+                    print(f"{score(c,at):6.2f} {c['category']:7} {c['streamer']:14} {c['views']:8} views {velocity:>12} {c['id']} | {c['title']} | {c['source_url']}")
+                print(f'{len(rows)} metadata candidates; footage and reuse permission still require review.')
             elif a.cmd=='add':
                 if a.views<0 or a.duration<=0: raise ValueError('Invalid duration/views.')
                 created=stamp(parse(a.created_at)) if a.created_at else stamp(now()); upsert(db,dict(id=a.id,streamer=a.streamer,category=a.category,title=a.title,source_url=a.url,created_at=created,duration=a.duration,views=a.views)); print('Candidate saved.')
